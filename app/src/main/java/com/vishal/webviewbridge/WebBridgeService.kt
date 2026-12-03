@@ -203,8 +203,8 @@ class WebBridgeService : Service() {
                         writeText(s, "200 OK", "ok")
                     }
                     "/type" -> {
-                        val txt = (params["text"] ?: "").replace("\", "\\").replace("'", "\'")
-                        val js = "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value='" + txt + "';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));if(el.form)el.form.submit();}})();"
+                        val txt = org.json.JSONObject.quote(params["text"] ?: "")
+                        val js = "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value=" + txt + ";el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));if(el.form)el.form.submit();}})();"
                         mainHandler.post { webView.evaluateJavascript(js, null) }
                         writeText(s, "200 OK", "ok")
                     }
