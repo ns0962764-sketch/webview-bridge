@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.PixelFormat
@@ -16,12 +17,17 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
@@ -45,12 +51,13 @@ class WebBridgeService : Service() {
     private val latestPng = AtomicReference<ByteArray>(ByteArray(0))
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
+    @Volatile private var currentVolume = 1.0f
 
     private val captureRunnable = object : Runnable {
         override fun run() {
             if (!running) return
             captureFrame()
-            mainHandler.postDelayed(this, 160L)
+            mainHandler.postDelayed(this, 180L)
         }
     }
 
@@ -63,17 +70,26 @@ class WebBridgeService : Service() {
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         webView = WebView(this).apply {
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.userAgentString =
                 "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = false
+            }
             webChromeClient = WebChromeClient()
         }
 
-        // Attach WebView to a 1px transparent overlay window so Android keeps rendering frames in background
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
         val params = WindowManager.LayoutParams(
             VIEW_W,
             VIEW_H,
@@ -83,15 +99,17 @@ class WebBridgeService : Service() {
                 @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = -VIEW_W + 1
-            y = -VIEW_H + 1
-            alpha = 0.01f
+            x = 0
+            y = 0
+            alpha = 0.005f
         }
         windowManager.addView(webView, params)
+        webView.onResume()
+        webView.resumeTimers()
 
         running = true
         mainHandler.postDelayed(captureRunnable, 500L)
@@ -100,7 +118,11 @@ class WebBridgeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val startUrl = intent?.getStringExtra("start_url").orEmpty().ifBlank { "https://www.google.com" }
-        mainHandler.post { webView.loadUrl(startUrl) }
+        mainHandler.post {
+            webView.onResume()
+            webView.resumeTimers()
+            webView.loadUrl(startUrl)
+        }
         return START_STICKY
     }
 
@@ -111,17 +133,21 @@ class WebBridgeService : Service() {
         }
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("MC WebView Bridge Active")
-            .setContentText("Serving Android WebView on 127.0.0.1:$PORT")
+            .setContentText("Live WebView + Speaker Audio on 127.0.0.1:$PORT")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
-        startForeground(101, notif)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        ServiceCompat.startForeground(this, 101, notif, fgsType)
     }
 
     private fun captureFrame() {
         try {
-            if (webView.width <= 0 || webView.height <= 0) return
-            val bmp = Bitmap.createBitmap(VIEW_W, VIEW_H, Bitmap.Config.ARGB_8888)
+            webView.resumeTimers()
+            val w = if (webView.width > 0) webView.width else VIEW_W
+            val h = if (webView.height > 0) webView.height else VIEW_H
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             webView.draw(canvas)
             val out = ByteArrayOutputStream()
@@ -130,6 +156,14 @@ class WebBridgeService : Service() {
             latestPng.set(out.toByteArray())
         } catch (_: Exception) {
         }
+    }
+
+    private fun applyVolumeJs(level: Float) {
+        val v = level.coerceIn(0f, 1f)
+        currentVolume = v
+        val muted = if (v <= 0.01f) "true" else "false"
+        val js = "(function(){document.querySelectorAll('video,audio').forEach(function(m){m.muted=$muted;m.volume=$v;});})();"
+        mainHandler.post { webView.evaluateJavascript(js, null) }
     }
 
     private fun startHttpServer() {
@@ -168,7 +202,11 @@ class WebBridgeService : Service() {
                     }
                     "/url" -> {
                         val target = params["target"] ?: "https://www.google.com"
-                        mainHandler.post { webView.loadUrl(target) }
+                        mainHandler.post {
+                            webView.onResume()
+                            webView.resumeTimers()
+                            webView.loadUrl(target)
+                        }
                         writeText(s, "200 OK", "ok")
                     }
                     "/click" -> {
@@ -190,6 +228,11 @@ class WebBridgeService : Service() {
                         mainHandler.post { webView.scrollBy(0, dy) }
                         writeText(s, "200 OK", "ok")
                     }
+                    "/volume" -> {
+                        val lvl = params["level"]?.toFloatOrNull() ?: 1.0f
+                        applyVolumeJs(lvl)
+                        writeText(s, "200 OK", "ok")
+                    }
                     "/back" -> {
                         mainHandler.post { if (webView.canGoBack()) webView.goBack() }
                         writeText(s, "200 OK", "ok")
@@ -203,12 +246,12 @@ class WebBridgeService : Service() {
                         writeText(s, "200 OK", "ok")
                     }
                     "/type" -> {
-                        val txt = org.json.JSONObject.quote(params["text"] ?: "")
-                        val js = "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value=" + txt + ";el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));if(el.form)el.form.submit();}})();"
+                        val txt = JSONObject.quote(params["text"] ?: "")
+                        val js = "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value=$txt;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));if(el.form)el.form.submit();}})();"
                         mainHandler.post { webView.evaluateJavascript(js, null) }
                         writeText(s, "200 OK", "ok")
                     }
-                    else -> writeText(s, "200 OK", "MC WebView Bridge Ready")
+                    else -> writeText(s, "200 OK", "MC WebView Bridge v2 Ready")
                 }
             } catch (_: Exception) {
             }
