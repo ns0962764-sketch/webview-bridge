@@ -36,31 +36,79 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 class WebBridgeService : Service() {
     companion object {
         const val PORT = 8765
-        // Render at 1080x608 so full mobile webpage width fits cleanly on high-DPI phones,
-        // then downscale to 640x360 PNG for fast streaming into Minecraft
-        const val VIEW_W = 1080
-        const val VIEW_H = 608
-        const val OUT_W = 640
-        const val OUT_H = 360
         const val CHANNEL_ID = "mc_webview_bridge"
     }
 
     private lateinit var windowManager: WindowManager
     private lateinit var webView: WebView
+    private lateinit var layoutParams: WindowManager.LayoutParams
     private val mainHandler = Handler(Looper.getMainLooper())
     private val latestPng = AtomicReference<ByteArray>(ByteArray(0))
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
+    @Volatile private var viewW = 960
+    @Volatile private var viewH = 540
+    @Volatile private var outW = 512
+    @Volatile private var outH = 288
+    private var frameTick = 0
+
+    // Mirrors HTML5 <video> frames onto an overlaid <canvas> so software draw() captures YouTube video
+    private val videoMirrorJs = """
+        (function(){
+          if (window.__mcVidMirror) return;
+          window.__mcVidMirror = true;
+          function attachAll(){
+            var vids = document.querySelectorAll('video');
+            vids.forEach(function(v){
+              if (v.__mcCanvas) return;
+              var c = document.createElement('canvas');
+              c.style.position = 'fixed';
+              c.style.pointerEvents = 'none';
+              c.style.zIndex = '2147483640';
+              c.style.display = 'none';
+              document.body.appendChild(c);
+              v.__mcCanvas = c;
+            });
+          }
+          setInterval(function(){
+            attachAll();
+            var vids = document.querySelectorAll('video');
+            vids.forEach(function(v){
+              var c = v.__mcCanvas;
+              if (!c) return;
+              var r = v.getBoundingClientRect();
+              if (r.width > 20 && r.height > 20 && v.readyState >= 2) {
+                c.style.display = 'block';
+                c.style.left = r.left + 'px';
+                c.style.top = r.top + 'px';
+                c.style.width = r.width + 'px';
+                c.style.height = r.height + 'px';
+                var cw = Math.min(480, Math.max(64, Math.round(r.width)));
+                var ch = Math.min(480, Math.max(64, Math.round(r.height)));
+                if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+                try { c.getContext('2d').drawImage(v, 0, 0, cw, ch); } catch(e){}
+              } else {
+                c.style.display = 'none';
+              }
+            });
+          }, 90);
+        })();
+    """.trimIndent()
 
     private val captureRunnable = object : Runnable {
         override fun run() {
             if (!running) return
+            frameTick++
+            if (frameTick % 25 == 0) {
+                webView.evaluateJavascript(videoMirrorJs, null)
+            }
             captureFrame()
-            mainHandler.postDelayed(this, 180L)
+            mainHandler.postDelayed(this, 100L)
         }
     }
 
@@ -87,6 +135,10 @@ class WebBridgeService : Service() {
                 "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = false
+                override fun onPageFinished(view: WebView, url: String?) {
+                    super.onPageFinished(view, url)
+                    view.evaluateJavascript(videoMirrorJs, null)
+                }
             }
             webChromeClient = WebChromeClient()
         }
@@ -94,9 +146,9 @@ class WebBridgeService : Service() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
-        val params = WindowManager.LayoutParams(
-            VIEW_W,
-            VIEW_H,
+        layoutParams = WindowManager.LayoutParams(
+            viewW,
+            viewH,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             else
@@ -111,12 +163,12 @@ class WebBridgeService : Service() {
             y = 0
             alpha = 0.005f
         }
-        windowManager.addView(webView, params)
+        windowManager.addView(webView, layoutParams)
         webView.onResume()
         webView.resumeTimers()
 
         running = true
-        mainHandler.postDelayed(captureRunnable, 500L)
+        mainHandler.postDelayed(captureRunnable, 400L)
         startHttpServer()
     }
 
@@ -130,14 +182,41 @@ class WebBridgeService : Service() {
         return START_STICKY
     }
 
+    private fun resizeToAspect(bw: Float, bh: Float) {
+        val ratio = (bw / bh).coerceIn(0.35f, 3.0f)
+        val newW: Int
+        val newH: Int
+        if (ratio >= 1.0f) {
+            newW = 1024
+            newH = (1024f / ratio).roundToInt().coerceIn(360, 1024)
+            outW = 512
+            outH = (512f / ratio).roundToInt().coerceIn(180, 512)
+        } else {
+            newH = 1024
+            newW = (1024f * ratio).roundToInt().coerceIn(360, 1024)
+            outH = 512
+            outW = (512f * ratio).roundToInt().coerceIn(180, 512)
+        }
+        viewW = newW
+        viewH = newH
+        mainHandler.post {
+            try {
+                layoutParams.width = viewW
+                layoutParams.height = viewH
+                windowManager.updateViewLayout(webView, layoutParams)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun startAsForeground() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(CHANNEL_ID, "MC WebView Bridge", NotificationManager.IMPORTANCE_LOW)
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MC WebView Bridge v2 Active")
-            .setContentText("Full-Screen WebView + Speaker Audio on 127.0.0.1:$PORT")
+            .setContentTitle("MC WebView Bridge v3 Active")
+            .setContentText("Video + Custom Aspect Ratio + Audio on 127.0.0.1:$PORT")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
@@ -149,12 +228,12 @@ class WebBridgeService : Service() {
     private fun captureFrame() {
         try {
             webView.resumeTimers()
-            val w = if (webView.width > 0) webView.width else VIEW_W
-            val h = if (webView.height > 0) webView.height else VIEW_H
+            val w = if (webView.width > 0) webView.width else viewW
+            val h = if (webView.height > 0) webView.height else viewH
             val fullBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(fullBmp)
             webView.draw(canvas)
-            val scaled = Bitmap.createScaledBitmap(fullBmp, OUT_W, OUT_H, true)
+            val scaled = Bitmap.createScaledBitmap(fullBmp, outW, outH, true)
             if (scaled !== fullBmp) fullBmp.recycle()
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.PNG, 80, out)
@@ -214,9 +293,15 @@ class WebBridgeService : Service() {
                         }
                         writeText(s, "200 OK", "ok")
                     }
+                    "/resize" -> {
+                        val bw = params["bw"]?.toFloatOrNull() ?: 3f
+                        val bh = params["bh"]?.toFloatOrNull() ?: 2f
+                        resizeToAspect(bw, bh)
+                        writeText(s, "200 OK", "ok")
+                    }
                     "/click" -> {
-                        val w = if (webView.width > 0) webView.width else VIEW_W
-                        val h = if (webView.height > 0) webView.height else VIEW_H
+                        val w = if (webView.width > 0) webView.width else viewW
+                        val h = if (webView.height > 0) webView.height else viewH
                         val x = (params["x"]?.toFloatOrNull() ?: 0.5f) * w
                         val y = (params["y"]?.toFloatOrNull() ?: 0.5f) * h
                         mainHandler.post {
@@ -258,7 +343,7 @@ class WebBridgeService : Service() {
                         mainHandler.post { webView.evaluateJavascript(js, null) }
                         writeText(s, "200 OK", "ok")
                     }
-                    else -> writeText(s, "200 OK", "MC WebView Bridge v2 Ready")
+                    else -> writeText(s, "200 OK", "MC WebView Bridge v3 Ready")
                 }
             } catch (_: Exception) {
             }
