@@ -40,8 +40,12 @@ import java.util.concurrent.atomic.AtomicReference
 class WebBridgeService : Service() {
     companion object {
         const val PORT = 8765
-        const val VIEW_W = 640
-        const val VIEW_H = 360
+        // Render at 1080x608 so full mobile webpage width fits cleanly on high-DPI phones,
+        // then downscale to 640x360 PNG for fast streaming into Minecraft
+        const val VIEW_W = 1080
+        const val VIEW_H = 608
+        const val OUT_W = 640
+        const val OUT_H = 360
         const val CHANNEL_ID = "mc_webview_bridge"
     }
 
@@ -51,7 +55,6 @@ class WebBridgeService : Service() {
     private val latestPng = AtomicReference<ByteArray>(ByteArray(0))
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
-    @Volatile private var currentVolume = 1.0f
 
     private val captureRunnable = object : Runnable {
         override fun run() {
@@ -71,6 +74,7 @@ class WebBridgeService : Service() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         webView = WebView(this).apply {
             setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            setInitialScale(85)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
@@ -132,8 +136,8 @@ class WebBridgeService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MC WebView Bridge Active")
-            .setContentText("Live WebView + Speaker Audio on 127.0.0.1:$PORT")
+            .setContentTitle("MC WebView Bridge v2 Active")
+            .setContentText("Full-Screen WebView + Speaker Audio on 127.0.0.1:$PORT")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
@@ -147,12 +151,14 @@ class WebBridgeService : Service() {
             webView.resumeTimers()
             val w = if (webView.width > 0) webView.width else VIEW_W
             val h = if (webView.height > 0) webView.height else VIEW_H
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
+            val fullBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(fullBmp)
             webView.draw(canvas)
+            val scaled = Bitmap.createScaledBitmap(fullBmp, OUT_W, OUT_H, true)
+            if (scaled !== fullBmp) fullBmp.recycle()
             val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.PNG, 80, out)
-            bmp.recycle()
+            scaled.compress(Bitmap.CompressFormat.PNG, 80, out)
+            scaled.recycle()
             latestPng.set(out.toByteArray())
         } catch (_: Exception) {
         }
@@ -160,7 +166,6 @@ class WebBridgeService : Service() {
 
     private fun applyVolumeJs(level: Float) {
         val v = level.coerceIn(0f, 1f)
-        currentVolume = v
         val muted = if (v <= 0.01f) "true" else "false"
         val js = "(function(){document.querySelectorAll('video,audio').forEach(function(m){m.muted=$muted;m.volume=$v;});})();"
         mainHandler.post { webView.evaluateJavascript(js, null) }
@@ -210,8 +215,10 @@ class WebBridgeService : Service() {
                         writeText(s, "200 OK", "ok")
                     }
                     "/click" -> {
-                        val x = (params["x"]?.toFloatOrNull() ?: 0.5f) * VIEW_W
-                        val y = (params["y"]?.toFloatOrNull() ?: 0.5f) * VIEW_H
+                        val w = if (webView.width > 0) webView.width else VIEW_W
+                        val h = if (webView.height > 0) webView.height else VIEW_H
+                        val x = (params["x"]?.toFloatOrNull() ?: 0.5f) * w
+                        val y = (params["y"]?.toFloatOrNull() ?: 0.5f) * h
                         mainHandler.post {
                             val now = SystemClock.uptimeMillis()
                             val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
