@@ -35,6 +35,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -48,67 +50,121 @@ class WebBridgeService : Service() {
     private lateinit var webView: WebView
     private lateinit var layoutParams: WindowManager.LayoutParams
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val encodeExecutor = Executors.newSingleThreadExecutor()
+    private val encodingBusy = AtomicBoolean(false)
     private val latestPng = AtomicReference<ByteArray>(ByteArray(0))
     private var serverSocket: ServerSocket? = null
+
     @Volatile private var running = false
+    @Volatile private var loopEnabled = true
+    @Volatile private var fullscreenVideo = true
     @Volatile private var viewW = 960
     @Volatile private var viewH = 540
-    @Volatile private var outW = 512
-    @Volatile private var outH = 288
+    @Volatile private var outW = 426
+    @Volatile private var outH = 240
     private var frameTick = 0
 
-    // Mirrors HTML5 <video> frames onto an overlaid <canvas> so software draw() captures YouTube video
-    private val videoMirrorJs = """
+    // Reused software bitmap for direct scaled draw (minimal GC, low latency)
+    private var drawBitmap: Bitmap? = null
+    private var drawCanvas: Canvas? = null
+
+    private fun buildHelperJs(): String {
+        val fsFlag = if (fullscreenVideo) "true" else "false"
+        val lpFlag = if (loopEnabled) "true" else "false"
+        return """
         (function(){
-          if (window.__mcVidMirror) return;
-          window.__mcVidMirror = true;
-          function attachAll(){
-            var vids = document.querySelectorAll('video');
-            vids.forEach(function(v){
-              if (v.__mcCanvas) return;
-              var c = document.createElement('canvas');
-              c.style.position = 'fixed';
-              c.style.pointerEvents = 'none';
-              c.style.zIndex = '2147483640';
-              c.style.display = 'none';
-              document.body.appendChild(c);
-              v.__mcCanvas = c;
-            });
-          }
+          window.__mcFs = $fsFlag;
+          window.__mcLoop = $lpFlag;
+          if (window.__mcCinemaInit) return;
+          window.__mcCinemaInit = true;
+          var fsCanvas = document.createElement('canvas');
+          fsCanvas.style.position = 'fixed';
+          fsCanvas.style.left = '0';
+          fsCanvas.style.top = '0';
+          fsCanvas.style.width = '100vw';
+          fsCanvas.style.height = '100vh';
+          fsCanvas.style.background = '#000';
+          fsCanvas.style.pointerEvents = 'none';
+          fsCanvas.style.zIndex = '2147483647';
+          fsCanvas.style.display = 'none';
+          document.body.appendChild(fsCanvas);
+
           setInterval(function(){
-            attachAll();
-            var vids = document.querySelectorAll('video');
+            var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+            var best = null;
+            var bestArea = 0;
             vids.forEach(function(v){
-              var c = v.__mcCanvas;
-              if (!c) return;
-              var r = v.getBoundingClientRect();
-              if (r.width > 20 && r.height > 20 && v.readyState >= 2) {
-                c.style.display = 'block';
-                c.style.left = r.left + 'px';
-                c.style.top = r.top + 'px';
-                c.style.width = r.width + 'px';
-                c.style.height = r.height + 'px';
-                var cw = Math.min(480, Math.max(64, Math.round(r.width)));
-                var ch = Math.min(480, Math.max(64, Math.round(r.height)));
-                if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
-                try { c.getContext('2d').drawImage(v, 0, 0, cw, ch); } catch(e){}
+              if (window.__mcLoop) {
+                v.loop = true;
+                if (v.ended) { try { v.currentTime = 0; v.play(); } catch(e){} }
               } else {
-                c.style.display = 'none';
+                v.loop = false;
+              }
+              var r = v.getBoundingClientRect();
+              var area = r.width * r.height;
+              if (area > bestArea && v.readyState >= 2) {
+                bestArea = area;
+                best = v;
               }
             });
-          }, 90);
+
+            if (best && window.__mcFs) {
+              fsCanvas.style.display = 'block';
+              var cw = 426, ch = 240;
+              if (window.innerHeight > window.innerWidth) { cw = 240; ch = 426; }
+              if (fsCanvas.width !== cw || fsCanvas.height !== ch) { fsCanvas.width = cw; fsCanvas.height = ch; }
+              var ctx = fsCanvas.getContext('2d');
+              ctx.fillStyle = '#000';
+              ctx.fillRect(0, 0, cw, ch);
+              var vw = best.videoWidth || cw, vh = best.videoHeight || ch;
+              var scale = Math.min(cw / vw, ch / vh);
+              var dw = vw * scale, dh = vh * scale;
+              var dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+              try { ctx.drawImage(best, dx, dy, dw, dh); } catch(e){}
+            } else if (best && !window.__mcFs) {
+              var r = best.getBoundingClientRect();
+              fsCanvas.style.display = 'block';
+              fsCanvas.style.left = r.left + 'px';
+              fsCanvas.style.top = r.top + 'px';
+              fsCanvas.style.width = r.width + 'px';
+              fsCanvas.style.height = r.height + 'px';
+              var cw = Math.min(426, Math.max(64, Math.round(r.width)));
+              var ch = Math.min(426, Math.max(64, Math.round(r.height)));
+              if (fsCanvas.width !== cw || fsCanvas.height !== ch) { fsCanvas.width = cw; fsCanvas.height = ch; }
+              try { fsCanvas.getContext('2d').drawImage(best, 0, 0, cw, ch); } catch(e){}
+            } else {
+              fsCanvas.style.display = 'none';
+              fsCanvas.style.left = '0';
+              fsCanvas.style.top = '0';
+              fsCanvas.style.width = '100vw';
+              fsCanvas.style.height = '100vh';
+            }
+          }, 60);
         })();
-    """.trimIndent()
+        """.trimIndent()
+    }
+
+    private fun normalizeVideoUrl(raw: String): String {
+        if (!fullscreenVideo) return raw
+        val ytRegex = Regex("""(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/|embed/))([A-Za-z0-9_-]{11})""")
+        val m = ytRegex.find(raw)
+        if (m != null) {
+            val id = m.groupValues[1]
+            val loopPart = if (loopEnabled) "&loop=1&playlist=$id" else ""
+            return "https://www.youtube.com/embed/$id?autoplay=1&playsinline=1&controls=0&rel=0$loopPart"
+        }
+        return raw
+    }
 
     private val captureRunnable = object : Runnable {
         override fun run() {
             if (!running) return
             frameTick++
-            if (frameTick % 25 == 0) {
-                webView.evaluateJavascript(videoMirrorJs, null)
+            if (frameTick % 20 == 0) {
+                webView.evaluateJavascript(buildHelperJs(), null)
             }
-            captureFrame()
-            mainHandler.postDelayed(this, 100L)
+            captureFrameFast()
+            mainHandler.postDelayed(this, 60L)
         }
     }
 
@@ -137,7 +193,7 @@ class WebBridgeService : Service() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = false
                 override fun onPageFinished(view: WebView, url: String?) {
                     super.onPageFinished(view, url)
-                    view.evaluateJavascript(videoMirrorJs, null)
+                    view.evaluateJavascript(buildHelperJs(), null)
                 }
             }
             webChromeClient = WebChromeClient()
@@ -168,7 +224,7 @@ class WebBridgeService : Service() {
         webView.resumeTimers()
 
         running = true
-        mainHandler.postDelayed(captureRunnable, 400L)
+        mainHandler.postDelayed(captureRunnable, 300L)
         startHttpServer()
     }
 
@@ -184,21 +240,17 @@ class WebBridgeService : Service() {
 
     private fun resizeToAspect(bw: Float, bh: Float) {
         val ratio = (bw / bh).coerceIn(0.35f, 3.0f)
-        val newW: Int
-        val newH: Int
         if (ratio >= 1.0f) {
-            newW = 1024
-            newH = (1024f / ratio).roundToInt().coerceIn(360, 1024)
-            outW = 512
-            outH = (512f / ratio).roundToInt().coerceIn(180, 512)
+            viewW = 960
+            viewH = (960f / ratio).roundToInt().coerceIn(320, 960)
+            outW = 426
+            outH = (426f / ratio).roundToInt().coerceIn(160, 426)
         } else {
-            newH = 1024
-            newW = (1024f * ratio).roundToInt().coerceIn(360, 1024)
-            outH = 512
-            outW = (512f * ratio).roundToInt().coerceIn(180, 512)
+            viewH = 960
+            viewW = (960f * ratio).roundToInt().coerceIn(320, 960)
+            outH = 426
+            outW = (426f * ratio).roundToInt().coerceIn(160, 426)
         }
-        viewW = newW
-        viewH = newH
         mainHandler.post {
             try {
                 layoutParams.width = viewW
@@ -215,8 +267,8 @@ class WebBridgeService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MC WebView Bridge v3 Active")
-            .setContentText("Video + Custom Aspect Ratio + Audio on 127.0.0.1:$PORT")
+            .setContentTitle("MC WebView Bridge v4 Cinema")
+            .setContentText("Fast Video + Loop + Fullscreen on 127.0.0.1:$PORT")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
@@ -225,20 +277,43 @@ class WebBridgeService : Service() {
         ServiceCompat.startForeground(this, 101, notif, fgsType)
     }
 
-    private fun captureFrame() {
+    private fun captureFrameFast() {
+        if (encodingBusy.get()) return
         try {
-            webView.resumeTimers()
             val w = if (webView.width > 0) webView.width else viewW
             val h = if (webView.height > 0) webView.height else viewH
-            val fullBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(fullBmp)
+            val tw = outW
+            val th = outH
+
+            var bmp = drawBitmap
+            if (bmp == null || bmp.isRecycled || bmp.width != tw || bmp.height != th) {
+                bmp?.recycle()
+                bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+                drawBitmap = bmp
+                drawCanvas = Canvas(bmp)
+            }
+            val canvas = drawCanvas ?: return
+            canvas.save()
+            canvas.scale(tw.toFloat() / w.toFloat(), th.toFloat() / h.toFloat())
             webView.draw(canvas)
-            val scaled = Bitmap.createScaledBitmap(fullBmp, outW, outH, true)
-            if (scaled !== fullBmp) fullBmp.recycle()
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.PNG, 80, out)
-            scaled.recycle()
-            latestPng.set(out.toByteArray())
+            canvas.restore()
+
+            val copyForEncode = bmp.copy(Bitmap.Config.ARGB_8888, false)
+            if (encodingBusy.compareAndSet(false, true)) {
+                encodeExecutor.execute {
+                    try {
+                        val out = ByteArrayOutputStream(32768)
+                        copyForEncode.compress(Bitmap.CompressFormat.PNG, 0, out)
+                        latestPng.set(out.toByteArray())
+                    } catch (_: Exception) {
+                    } finally {
+                        copyForEncode.recycle()
+                        encodingBusy.set(false)
+                    }
+                }
+            } else {
+                copyForEncode.recycle()
+            }
         } catch (_: Exception) {
         }
     }
@@ -285,12 +360,25 @@ class WebBridgeService : Service() {
                         }
                     }
                     "/url" -> {
-                        val target = params["target"] ?: "https://www.google.com"
+                        params["fs"]?.let { fullscreenVideo = (it == "1") }
+                        params["loop"]?.let { loopEnabled = (it == "1") }
+                        val raw = params["target"] ?: "https://www.google.com"
+                        val finalUrl = normalizeVideoUrl(raw)
                         mainHandler.post {
                             webView.onResume()
                             webView.resumeTimers()
-                            webView.loadUrl(target)
+                            webView.loadUrl(finalUrl)
                         }
+                        writeText(s, "200 OK", "ok")
+                    }
+                    "/loop" -> {
+                        loopEnabled = (params["on"] == "1")
+                        mainHandler.post { webView.evaluateJavascript("window.__mcLoop=${loopEnabled};", null) }
+                        writeText(s, "200 OK", "ok")
+                    }
+                    "/fullscreen" -> {
+                        fullscreenVideo = (params["on"] == "1")
+                        mainHandler.post { webView.evaluateJavascript("window.__mcFs=${fullscreenVideo};", null) }
                         writeText(s, "200 OK", "ok")
                     }
                     "/resize" -> {
@@ -343,7 +431,7 @@ class WebBridgeService : Service() {
                         mainHandler.post { webView.evaluateJavascript(js, null) }
                         writeText(s, "200 OK", "ok")
                     }
-                    else -> writeText(s, "200 OK", "MC WebView Bridge v3 Ready")
+                    else -> writeText(s, "200 OK", "MC WebView Bridge v4 Ready")
                 }
             } catch (_: Exception) {
             }
@@ -375,8 +463,10 @@ class WebBridgeService : Service() {
     override fun onDestroy() {
         running = false
         mainHandler.removeCallbacksAndMessages(null)
+        encodeExecutor.shutdownNow()
         try { serverSocket?.close() } catch (_: Exception) {}
         try { windowManager.removeView(webView) } catch (_: Exception) {}
+        drawBitmap?.recycle()
         webView.destroy()
         super.onDestroy()
     }
